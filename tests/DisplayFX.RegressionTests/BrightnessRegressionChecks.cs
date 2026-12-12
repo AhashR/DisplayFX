@@ -163,6 +163,10 @@ internal static class BrightnessRegressionChecks
         Equal<bool?>(false, DisplayPowerNotifications.ParseState(DisplayPowerNotifications.DisplayState, 4, 0), "Display-off notification is parsed");
         Equal<bool?>(true, DisplayPowerNotifications.ParseState(DisplayPowerNotifications.DisplayState, 4, 1), "Display-on notification is parsed");
         Equal<bool?>(true, DisplayPowerNotifications.ParseState(DisplayPowerNotifications.DisplayState, 4, 2), "A dimmed display remains awake");
+        var primary = new Guid("02731015-4510-4526-99E6-E5A17EBD1AEA");
+        Equal<bool?>(false, DisplayPowerNotifications.ParseState(primary, 4, 0), "Primary monitor sleep can signal an idle display transition");
+        Equal<bool?>(true, DisplayPowerNotifications.ParseState(primary, 4, 1), "Primary monitor wake can signal a return from idle");
+        Equal<bool?>(null, DisplayPowerNotifications.ParseState(primary, 4, 2), "Primary power has no dimmed state");
         Equal<bool?>(null, DisplayPowerNotifications.ParseState(Guid.NewGuid(), 4, 1), "Unrelated power settings are ignored");
         Equal<bool?>(null, DisplayPowerNotifications.ParseState(DisplayPowerNotifications.DisplayState, 0, 1), "Incorrect power-notification data lengths are ignored");
     }

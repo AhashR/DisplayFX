@@ -15,16 +15,18 @@ namespace DisplayFX.Global.Controllers;
 /// </summary>
 public class BrightnessPersistenceController
 {
+    private static readonly TimeSpan WakeVerificationWindow = TimeSpan.FromSeconds(12);
+    private readonly TimeProvider _clock;
     private readonly DataController _dataController;
     private readonly DisplayCache _displayCache;
     private readonly ILogger _logger;
     private readonly MonitorBrightnessController _monitorBrightnessController;
     private readonly Dictionary<Monitor, PendingBrightness> _pending = new();
-    private sealed record PendingBrightness(int Level, bool Remember, CancellationTokenSource Cancellation);
+    private sealed record PendingBrightness(int Level, bool Remember, CancellationTokenSource Cancellation,
+        bool VerifyOnWake = false, long? FirstResponse = null);
     private Computer? _computer;
     private bool _startupRestoreStarted;
     private bool _restoreOnWake;
-    private long _verifyWakeAfter;
     private Task _recovery = Task.CompletedTask;
     private CancellationTokenSource? _recoveryWait;
     private bool _recoverNow;
@@ -33,8 +35,9 @@ public class BrightnessPersistenceController
         DataController dataController,
         DisplayCache displayCache,
         MonitorBrightnessController monitorBrightnessController,
-        ILogger logger)
+        ILogger logger, TimeProvider? clock = null)
     {
+        _clock = clock ?? TimeProvider.System;
         _dataController = dataController;
         _displayCache = displayCache;
         _monitorBrightnessController = monitorBrightnessController;
@@ -60,7 +63,6 @@ public class BrightnessPersistenceController
         _computer = null;
         _startupRestoreStarted = false;
         _restoreOnWake = false;
-        _verifyWakeAfter = 0;
         _recoverNow = false;
         _recoveryWait?.Cancel();
     }
@@ -167,10 +169,10 @@ public class BrightnessPersistenceController
         if (_restoreOnWake && _computer != null)
         {
             _restoreOnWake = false;
-            // Some monitors report the previous level before loading their OSD defaults.
-            // Keep automatic restores pending for a second pass in the recovery loop.
-            _verifyWakeAfter = Environment.TickCount64 + 2000;
             QueueRememberedBrightness(_computer);
+            // Each monitor can take a different time to start answering DDC requests.
+            foreach (var monitor in _pending.Keys.ToArray())
+                _pending[monitor] = _pending[monitor] with { VerifyOnWake = true, FirstResponse = null };
         }
         NotifyDisplaysChanged();
         StartRecovery();
@@ -201,6 +203,8 @@ public class BrightnessPersistenceController
                 _logger.Warn(exception, "Could not check pending monitor brightness.");
             }
             var maximumDelay = _pending.Values.Any(pending => pending.Remember) ? 5 : 30;
+            if (_pending.Values.Any(pending => pending.FirstResponse is long first &&
+                _clock.GetElapsedTime(first) < WakeVerificationWindow)) maximumDelay = 4;
             delay = Math.Min(delay * 2, maximumDelay);
         }
     }
@@ -222,11 +226,19 @@ public class BrightnessPersistenceController
             var token = pending.Cancellation.Token;
             try
             {
-                if (!await Task.Run(() => _monitorBrightnessController.TryRestoreBrightness(display, pending.Level, token)))
-                    return;
+                var (applied, readable) = await Task.Run(() =>
+                    _monitorBrightnessController.RestoreBrightness(display, pending.Level, token));
+                if (!applied || _monitorBrightnessController.IsDisplaySleeping) return;
                 if (!_pending.TryGetValue(monitor, out var current) || !ReferenceEquals(current, pending)) return;
-                if (!pending.Remember && Environment.TickCount64 < _verifyWakeAfter) return;
-                RemovePending(monitor);
+                // Firmware can reload the OSD level even after several correct readings.
+                // Never repeat a successful blind write to a write-only monitor.
+                var first = pending.FirstResponse ?? _clock.GetTimestamp();
+                if (pending.VerifyOnWake && readable && _clock.GetElapsedTime(first) < WakeVerificationWindow)
+                {
+                    if (!pending.FirstResponse.HasValue)
+                        _pending[monitor] = pending with { FirstResponse = first, Remember = false };
+                }
+                else RemovePending(monitor);
                 if (pending.Remember) Remember(display, pending.Level);
             }
             catch (Exception exception)

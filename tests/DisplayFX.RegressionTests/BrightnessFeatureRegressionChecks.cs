@@ -247,7 +247,8 @@ internal static class BrightnessFeatureRegressionChecks
             startupHardware.Levels[editedDisplay.DevicePath] = 25;
 
             var startupCache = new FixedDisplayCache(new[] { first, second, editedDisplay });
-            var startupPersistence = new BrightnessPersistenceController(data, startupCache, startupHardware, logger);
+            var clock = new WakeClock();
+            var startupPersistence = new BrightnessPersistenceController(data, startupCache, startupHardware, logger, clock);
             startupPersistence.Attach(computer);
             using var flyout = new BrightnessFlyoutViewModel(startupHardware, startupCache, startupPersistence,
                 deferInitialization: false);
@@ -255,6 +256,17 @@ internal static class BrightnessFeatureRegressionChecks
                 BindingFlags.Instance | BindingFlags.NonPublic)!;
             var displayChanged = typeof(BrightnessPersistenceController).GetMethod("NotifyDisplaysChanged",
                 BindingFlags.Instance | BindingFlags.NonPublic)!;
+            async Task FinishWakeAsync()
+            {
+                var recovery = (Task)restoreMethod.Invoke(startupPersistence, null)!;
+                while (!recovery.IsCompleted)
+                {
+                    await Task.WhenAny(recovery, Task.Delay(50));
+                    clock.Advance(2);
+                    displayChanged.Invoke(startupPersistence, null);
+                }
+                await recovery;
+            }
             Pump(async () =>
             {
                 var restore = (Task)restoreMethod.Invoke(startupPersistence, null)!;
@@ -290,24 +302,51 @@ internal static class BrightnessFeatureRegressionChecks
                 startupHardware.NotifyDisplayPower(false);
                 startupHardware.FailNextWrites = 1;
                 startupHardware.NotifyDisplayPower(true);
-                await (Task)restoreMethod.Invoke(startupPersistence, null)!;
+                await FinishWakeAsync();
                 Check(startupHardware.Levels[first.DevicePath] == 68 && monitor.LastBrightness == 68 &&
                       startupHardware.Writes == beforeWake + 2,
                     "With the flyout closed, wake must retry the saved level after an OSD reset and skip unchanged displays.");
 
-                // Some displays report the old level once before loading their OSD setting.
+                // Simulate a slow first response followed by several good readings and a late OSD reset.
+                var matchingReads = 0;
                 void ResetAfterRead(Display display, BrightnessStatus status)
                 {
                     if (display != first || status.Brightness != 68) return;
+                    if (Interlocked.Increment(ref matchingReads) < 3) return;
                     startupHardware.StatusChanged -= ResetAfterRead;
                     startupHardware.Levels[first.DevicePath] = 85;
                 }
                 startupHardware.NotifyDisplayPower(false);
                 startupHardware.StatusChanged += ResetAfterRead;
                 startupHardware.NotifyDisplayPower(true);
-                await (Task)restoreMethod.Invoke(startupPersistence, null)!;
-                Check(startupHardware.Levels[first.DevicePath] == 68 && startupHardware.Writes == beforeWake + 3,
-                    "A second wake must recover an OSD reset that occurs after the first successful read.");
+                clock.Advance(20);
+                await FinishWakeAsync();
+                Check(matchingReads == 3 && startupHardware.Levels[first.DevicePath] == 68 &&
+                      startupHardware.Writes == beforeWake + 3,
+                    "Wake must correct a late OSD reset after several successful reads.");
+
+                startupHardware.NotifyDisplayPower(false);
+                startupHardware.NotifyDisplayPower(true);
+                using var activeRow = new BrightnessMonitorViewModel(editedDisplay, startupHardware,
+                    brightnessApplied: startupPersistence.Remember, name: "Edited", persistence: startupPersistence);
+                activeRow.Brightness = 35;
+                await activeRow.FlushPendingBrightnessAsync();
+                await FinishWakeAsync();
+                Check(startupHardware.Levels[editedDisplay.DevicePath] == 35 && editedMonitor.LastBrightness == 35,
+                    "A manual adjustment during wake must cancel the remaining checks of the old level.");
+            });
+
+            Pump(async () =>
+            {
+                var beforeWake = startupHardware.Writes;
+                startupHardware.NotifyDisplayPower(false);
+                startupHardware.FailReads.Add(editedDisplay.DevicePath);
+                startupHardware.Levels[editedDisplay.DevicePath] = 85;
+                startupHardware.NotifyDisplayPower(true);
+                await FinishWakeAsync();
+                startupHardware.FailReads.Clear();
+                Check(startupHardware.Levels[editedDisplay.DevicePath] == 35 && startupHardware.Writes == beforeWake + 1,
+                    "A write-only monitor must receive the saved level just once during wake verification.");
             });
 
             var queuedFlyout = new BrightnessFlyoutViewModel(startupHardware, startupCache, startupPersistence,
@@ -339,7 +378,7 @@ internal static class BrightnessFeatureRegressionChecks
                 startupHardware.FailSupport.Clear();
                 startupHardware.FailWrites = false;
                 startupHardware.NotifyDisplayPower(true);
-                await (Task)restoreMethod.Invoke(startupPersistence, null)!;
+                await FinishWakeAsync();
                 Check(startupHardware.Levels[first.DevicePath] == 74 && monitor.LastBrightness == 74 &&
                       startupHardware.Writes == writesWhileAsleep + 1,
                     "Wake must finish the latest queued adjustment and persist it even after the flyout closes.");
@@ -352,6 +391,14 @@ internal static class BrightnessFeatureRegressionChecks
             Directory.Delete(directory, true);
         }
         return count;
+    }
+
+    private sealed class WakeClock : TimeProvider
+    {
+        private long _seconds;
+        public override long TimestampFrequency => 1;
+        public override long GetTimestamp() => _seconds;
+        public void Advance(int seconds) => _seconds += seconds;
     }
 
     private sealed class FakeBrightness : MonitorBrightnessController

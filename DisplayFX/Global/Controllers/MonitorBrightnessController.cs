@@ -129,16 +129,17 @@ public partial class MonitorBrightnessController
             return !IsDisplaySleeping && GetVersion(display) == expectedVersion && SetBrightness(display, brightness);
     }
 
-    internal bool TryRestoreBrightness(Display display, int brightness, CancellationToken cancellationToken)
+    internal (bool Applied, bool Readable) RestoreBrightness(Display display, int brightness, CancellationToken cancellationToken)
     {
         var channel = _channels.GetOrAdd(display.DevicePath, _ => new Channel());
         lock (channel)
         {
             if (cancellationToken.IsCancellationRequested || IsDisplaySleeping)
-                return false;
-            if (GetBrightness(display) == brightness)
-                return true;
-            return !cancellationToken.IsCancellationRequested && SetBrightness(display, brightness);
+                return (false, false);
+            var current = GetBrightness(display);
+            if (current == brightness) return (true, true);
+            var applied = !cancellationToken.IsCancellationRequested && !IsDisplaySleeping && SetBrightness(display, brightness);
+            return (applied, current.HasValue || channel.HasReadback);
         }
     }
 
