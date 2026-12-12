@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
@@ -13,34 +14,40 @@ namespace DisplayFX.Interface.BrightnessFlyout;
 /// <summary>Coalesces slider input and serializes slow monitor writes away from the UI thread.</summary>
 public class BrightnessMonitorViewModel : Screen, IDisposable
 {
+    private static readonly int[] WriteRetryDelays = { 180, 600, 1500 };
     private readonly MonitorBrightnessController _brightnessController;
     private readonly Action<BrightnessMonitorViewModel, double>? _brightnessChanged;
     private readonly Action<Display, int>? _brightnessApplied;
+    private readonly BrightnessPersistenceController? _persistence;
     private readonly Dispatcher _dispatcher;
     private readonly DispatcherTimer _writeDebounce;
     private readonly DispatcherTimer _recoveryTimer;
     private Task _worker = Task.CompletedTask;
+    private CancellationTokenSource? _retryDelay;
     private int? _pendingBrightness;
     private bool _writeInFlight;
     private bool _disposed;
     private double _brightness;
     private string _statusMessage = "";
     private bool _hasError;
+    private bool _isReconnecting;
     private bool _refreshing;
     private bool _initializing;
     private bool _hasKnownBrightness;
+    private int? _confirmedBrightness;
     private long _editVersion;
 
     public BrightnessMonitorViewModel(Display display, MonitorBrightnessController brightnessController,
         Action<BrightnessMonitorViewModel, double>? brightnessChanged = null,
         Action<Display, int>? brightnessApplied = null, string? name = null, int? rememberedBrightness = null,
-        bool deferInitialization = false, string details = "")
+        bool deferInitialization = false, string details = "", BrightnessPersistenceController? persistence = null)
     {
         Display = display;
         Details = details;
         _brightnessController = brightnessController;
         _brightnessChanged = brightnessChanged;
         _brightnessApplied = brightnessApplied;
+        _persistence = persistence;
         _dispatcher = Application.Current?.Dispatcher ?? Dispatcher.CurrentDispatcher;
         Name = string.IsNullOrWhiteSpace(name) ? (deferInitialization ? "Monitor" : ResolveName(display)) : name;
         var current = deferInitialization ? null : brightnessController.GetBrightness(display);
@@ -48,9 +55,10 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
         var known = current ?? brightnessController.GetLastKnownBrightness(display) ?? rememberedBrightness;
         _brightness = known ?? 0;
         _hasKnownBrightness = known.HasValue;
+        _confirmedBrightness = known;
         _initializing = deferInitialization;
-        HasError = !deferInitialization && !current.HasValue && !brightnessController.IsDisplaySleeping;
-        StatusMessage = HasError ? "Brightness unavailable. Check the monitor connection and DDC/CI setting." : "";
+        if (!deferInitialization && !brightnessController.IsDisplaySleeping)
+            UpdateReadStatus(current, SupportsBrightness);
         _writeDebounce = new DispatcherTimer(DispatcherPriority.Background, _dispatcher)
         { Interval = TimeSpan.FromMilliseconds(120) };
         _writeDebounce.Tick += OnWriteTick;
@@ -85,6 +93,8 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
     public string Details { get; }
     public bool HasDetails => Details.Length > 0;
     public bool SupportsBrightness { get; private set; }
+    public bool CanAdjustBrightness => !_brightnessController.IsDisplaySleeping &&
+        (SupportsBrightness || (_persistence != null && _confirmedBrightness.HasValue));
     public string BrightnessText => _hasKnownBrightness ? $"{_brightness:0}%" : "—";
     public string StatusMessage
     {
@@ -96,6 +106,11 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
         get => _hasError;
         private set { _hasError = value; NotifyOfPropertyChange(); }
     }
+    public bool IsReconnecting
+    {
+        get => _isReconnecting;
+        private set { _isReconnecting = value; NotifyOfPropertyChange(); }
+    }
     public double Brightness
     {
         get => _brightness;
@@ -106,13 +121,16 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
 
     private void QueueBrightness(double value, bool broadcast)
     {
-        if (_disposed || !SupportsBrightness || !double.IsFinite(value)) return;
+        if (_disposed || !CanAdjustBrightness || !double.IsFinite(value)) return;
         var target = (int)Math.Round(Math.Clamp(value, 0, 100));
         if (target == _brightness && !HasError) return;
         _editVersion++;
         _brightness = target;
         _hasKnownBrightness = true;
         _pendingBrightness = target;
+        _persistence?.SupersedePendingBrightness(Display);
+        _retryDelay?.Cancel();
+        IsReconnecting = false;
         HasError = false;
         StatusMessage = "";
         NotifyOfPropertyChange(nameof(Brightness));
@@ -143,20 +161,38 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
             {
                 var target = _pendingBrightness.Value;
                 _pendingBrightness = null;
-                var applied = await Task.Run(() => _brightnessController.SetBrightness(Display, target));
-                // A transient busy monitor gets one automatic retry. Newer input takes priority.
-                if (!applied && !_pendingBrightness.HasValue && !_disposed)
+                if (!SupportsBrightness && _persistence?.DeferSliderBrightness(Display, target) == true)
                 {
-                    await Task.Delay(180);
-                    if (!_pendingBrightness.HasValue && !_disposed)
-                        applied = await Task.Run(() => _brightnessController.SetBrightness(Display, target));
+                    ShowPendingBrightness(target);
+                    continue;
+                }
+                var applied = await ApplyToCurrentDisplayAsync(target);
+                foreach (var delay in WriteRetryDelays)
+                {
+                    if (applied || _pendingBrightness.HasValue || _disposed) break;
+                    using var retryDelay = new CancellationTokenSource();
+                    _retryDelay = retryDelay;
+                    try { await Task.Delay(delay, retryDelay.Token); }
+                    catch (OperationCanceledException) { break; }
+                    finally { _retryDelay = null; }
+                    if (_pendingBrightness.HasValue || _disposed) break;
+                    applied = await ApplyToCurrentDisplayAsync(target);
                 }
                 var latest = _brightnessController.GetLastKnownBrightness(Display);
-                if (applied && (!latest.HasValue || latest == target)) _brightnessApplied?.Invoke(Display, target);
+                if (applied && (!latest.HasValue || latest == target))
+                {
+                    _confirmedBrightness = target;
+                    _brightnessApplied?.Invoke(Display, target);
+                }
                 if (!_pendingBrightness.HasValue && !_disposed)
                 {
-                    HasError = !applied;
-                    StatusMessage = applied ? "" : "Brightness change failed. Check the monitor connection and DDC/CI setting.";
+                    if (!applied && _persistence?.DeferSliderBrightness(Display, target) == true)
+                        ShowPendingBrightness(target);
+                    else
+                    {
+                        HasError = !applied;
+                        StatusMessage = applied ? "" : "Brightness change failed. Check the monitor connection and DDC/CI setting.";
+                    }
                 }
                 if (_pendingBrightness.HasValue) await Task.Delay(100);
             }
@@ -169,13 +205,22 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
         finally
         {
             _writeInFlight = false;
-            if (!_disposed && !_pendingBrightness.HasValue && _brightnessController.GetLastKnownBrightness(Display) is int latest)
+            NotifyOfPropertyChange(nameof(CanAdjustBrightness));
+            if (!_disposed && !_pendingBrightness.HasValue)
             {
-                _brightness = latest;
+                var latest = _brightnessController.GetLastKnownBrightness(Display) ?? _confirmedBrightness;
+                _brightness = latest ?? 0;
+                _hasKnownBrightness = latest.HasValue;
                 NotifyOfPropertyChange(nameof(Brightness));
                 NotifyOfPropertyChange(nameof(BrightnessText));
             }
         }
+    }
+
+    private Task<bool> ApplyToCurrentDisplayAsync(int brightness)
+    {
+        var display = Display;
+        return Task.Run(() => _brightnessController.SetBrightness(display, brightness));
     }
 
     /// <summary>Includes in-flight and final pending input, even when closing before the timer fires.</summary>
@@ -188,7 +233,8 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
 
     private async void OnRecoveryTick(object? sender, EventArgs args)
     {
-        if (HasError || !SupportsBrightness) await RefreshBrightnessAsync();
+        if (_persistence?.GetPendingSliderBrightness(Display) == null && (IsReconnecting || HasError || !SupportsBrightness))
+            await RefreshBrightnessAsync();
     }
 
     private void OnDisplayPowerChanged(bool awake)
@@ -199,44 +245,68 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
             if (!awake)
             {
                 SupportsBrightness = false;
+                IsReconnecting = false;
                 HasError = false;
                 StatusMessage = "Display asleep";
                 NotifyOfPropertyChange(nameof(SupportsBrightness));
             }
             else _ = RefreshBrightnessAsync();
+            NotifyOfPropertyChange(nameof(CanAdjustBrightness));
         }
         if (_dispatcher.CheckAccess()) Update(); else _dispatcher.BeginInvoke(Update);
     }
 
     public async Task RefreshBrightnessAsync(Display? updatedDisplay = null)
     {
-        if (_disposed || _refreshing || _writeInFlight || _pendingBrightness.HasValue || _brightnessController.IsDisplaySleeping) return;
+        if (_disposed) return;
         if (updatedDisplay != null && string.Equals(updatedDisplay.DevicePath, Display.DevicePath, StringComparison.OrdinalIgnoreCase)) Display = updatedDisplay;
+        if (_refreshing || _writeInFlight || _pendingBrightness.HasValue || _brightnessController.IsDisplaySleeping) return;
         _refreshing = true;
         var editVersion = _editVersion;
+        var display = Display;
         try
         {
             var (current, supported, version) = await Task.Run(() =>
             {
-                var brightness = _brightnessController.GetBrightness(Display);
-                return (brightness, brightness.HasValue || _brightnessController.SupportsBrightness(Display), _brightnessController.GetVersion(Display));
+                var brightness = _brightnessController.GetBrightness(display);
+                return (brightness, brightness.HasValue || _brightnessController.SupportsBrightness(display), _brightnessController.GetVersion(display));
             });
             if (_disposed || editVersion != _editVersion || version != _brightnessController.GetVersion(Display) ||
                 _writeInFlight || _pendingBrightness.HasValue || _brightnessController.IsDisplaySleeping) return;
-            var readSucceeded = current.HasValue;
+            _confirmedBrightness = current ?? _confirmedBrightness;
+            UpdateReadStatus(current, supported);
             current = _brightnessController.GetLastKnownBrightness(Display) ?? current;
             SupportsBrightness = supported;
-            HasError = !readSucceeded;
-            StatusMessage = readSucceeded ? "" : supported
-                ? "Brightness cannot be read. You can still adjust this monitor."
-                : "Monitor is unavailable. Controls reconnect automatically when it wakes.";
             if (current.HasValue) { _brightness = current.Value; _hasKnownBrightness = true; }
             NotifyOfPropertyChange(nameof(SupportsBrightness));
+            NotifyOfPropertyChange(nameof(CanAdjustBrightness));
             NotifyOfPropertyChange(nameof(Brightness));
             NotifyOfPropertyChange(nameof(BrightnessText));
         }
-        catch (Exception) { HasError = true; StatusMessage = "Monitor is unavailable. Controls reconnect automatically when it wakes."; }
+        catch (Exception) { UpdateReadStatus(null, SupportsBrightness); }
         finally { _refreshing = false; }
+    }
+
+    private void ShowPendingBrightness(int level)
+    {
+        HasError = false;
+        StatusMessage = $"Waiting to apply {level}%…";
+        IsReconnecting = true;
+    }
+
+    private void UpdateReadStatus(int? current, bool supported)
+    {
+        if (_persistence?.GetPendingSliderBrightness(Display) is int target && target != current)
+        {
+            ShowPendingBrightness(target);
+            return;
+        }
+
+        IsReconnecting = !current.HasValue && _confirmedBrightness.HasValue && _brightnessController.IsAwaitingWakeResponse(Display);
+        HasError = !current.HasValue && !IsReconnecting;
+        StatusMessage = current.HasValue ? "" : IsReconnecting ? "Reconnecting brightness controls…" : supported
+            ? "Brightness cannot be read. You can still adjust this monitor."
+            : "Monitor is unavailable. Controls reconnect automatically when it responds.";
     }
 
     private void OnStatusChanged(Display display, BrightnessStatus status)
@@ -246,14 +316,28 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
         void Update()
         {
             if (_disposed || version != _brightnessController.GetVersion(display) || _initializing || _refreshing || _writeInFlight || _pendingBrightness.HasValue || _brightnessController.IsDisplaySleeping) return;
+            if (status.IsError && !status.Brightness.HasValue)
+            {
+                UpdateReadStatus(null, SupportsBrightness);
+                return;
+            }
+            if (status.IsError && _persistence?.GetPendingSliderBrightness(Display) is int target)
+            {
+                ShowPendingBrightness(target);
+                return;
+            }
+            IsReconnecting = false;
             HasError = status.IsError;
             StatusMessage = status.IsError ? status.Message : "";
             if (!status.IsError && status.Brightness.HasValue)
             {
                 _brightness = status.Brightness.Value;
                 _hasKnownBrightness = true;
+                _confirmedBrightness = status.Brightness.Value;
                 SupportsBrightness = true;
+                UpdateReadStatus(status.Brightness, true);
                 NotifyOfPropertyChange(nameof(SupportsBrightness));
+                NotifyOfPropertyChange(nameof(CanAdjustBrightness));
                 NotifyOfPropertyChange(nameof(Brightness));
                 NotifyOfPropertyChange(nameof(BrightnessText));
             }
@@ -266,6 +350,7 @@ public class BrightnessMonitorViewModel : Screen, IDisposable
     {
         _disposed = true;
         _pendingBrightness = null;
+        _retryDelay?.Cancel();
         _writeDebounce.Stop();
         _writeDebounce.Tick -= OnWriteTick;
         _recoveryTimer.Stop();

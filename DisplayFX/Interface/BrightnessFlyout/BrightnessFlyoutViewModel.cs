@@ -23,6 +23,7 @@ public class BrightnessFlyoutViewModel : Screen, IDisposable
     private readonly MonitorTopologyController? _topology;
     private bool _disposed;
     private bool _refreshing;
+    private bool _refreshRequested;
 
     public BrightnessFlyoutViewModel(
         MonitorBrightnessController brightnessController,
@@ -59,9 +60,9 @@ public class BrightnessFlyoutViewModel : Screen, IDisposable
 
     private BrightnessMonitorViewModel CreateRow(Display display, bool deferInitialization) => new(
         display, _brightnessController,
-        brightnessChanged: (row, _) => _persistence.CancelStartupRestore(row.Display),
         brightnessApplied: _persistence.Remember, name: _persistence.GetMonitorName(display),
-        rememberedBrightness: _persistence.GetRememberedBrightness(display), deferInitialization: deferInitialization);
+        rememberedBrightness: _persistence.GetRememberedBrightness(display), deferInitialization: deferInitialization,
+        persistence: _persistence);
 
     private static bool IsSameDisplay(Display first, Display second) =>
         string.Equals(first.DevicePath, second.DevicePath, StringComparison.OrdinalIgnoreCase);
@@ -112,27 +113,39 @@ public class BrightnessFlyoutViewModel : Screen, IDisposable
 
     private async Task RefreshDisplaysAsync(bool invalidateTransports)
     {
-        if (_disposed || _refreshing) return;
+        if (_disposed) return;
+        if (_refreshing)
+        {
+            _refreshRequested |= invalidateTransports;
+            return;
+        }
         _refreshing = true;
         try
         {
-            // Enumerating after wake replaces stale logical monitor objects as well as their DDC ranges.
-            var displays = await Task.Run(GetConnectedDisplays);
-            if (_disposed) return;
-            LinkStatus = null;
-            if (invalidateTransports) _brightnessController.InvalidateTransports();
-            foreach (var monitor in Monitors.ToList())
+            do
             {
-                var display = displays.FirstOrDefault(display => IsSameDisplay(display, monitor.Display));
-                if (display != null) await monitor.RefreshBrightnessAsync(display);
-                else
-                {
-                    monitor.Dispose();
-                    Monitors.Remove(monitor);
-                }
+                _refreshRequested = false;
+                // Enumerating after wake replaces stale logical monitor objects as well as their DDC ranges.
+                var displays = await Task.Run(GetConnectedDisplays);
                 if (_disposed) return;
-            }
-            SeedConnectedDisplays(displays);
+                LinkStatus = null;
+                if (invalidateTransports) _brightnessController.InvalidateTransports();
+                _persistence.NotifyDisplaysChanged();
+                var refreshes = new List<Task>();
+                foreach (var monitor in Monitors.ToList())
+                {
+                    var display = displays.FirstOrDefault(display => IsSameDisplay(display, monitor.Display));
+                    if (display != null) refreshes.Add(monitor.RefreshBrightnessAsync(display));
+                    else
+                    {
+                        monitor.Dispose();
+                        Monitors.Remove(monitor);
+                    }
+                }
+                SeedConnectedDisplays(displays);
+                await Task.WhenAll(refreshes);
+                invalidateTransports = true;
+            } while (_refreshRequested && !_disposed);
         }
         catch (Exception) { LinkStatus = "Display controls reconnect automatically after wake."; }
         finally { _refreshing = false; }

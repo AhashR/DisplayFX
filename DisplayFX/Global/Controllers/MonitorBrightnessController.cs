@@ -29,13 +29,23 @@ public partial class MonitorBrightnessController
     private readonly ConcurrentDictionary<string, BrightnessStatus> _statuses = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, int> _lastKnown = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _versions = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, long> _responsiveWakeVersions = new(StringComparer.OrdinalIgnoreCase);
     public long GetVersion(Display display) => _versions.TryGetValue(display.DevicePath, out var version) ? version : 0;
     private volatile bool _displaysAsleep;
+    private long _wakeVersion;
     public bool IsDisplaySleeping => _displaysAsleep;
     public event Action<bool>? DisplayPowerChanged;
     public int? GetLastKnownBrightness(Display display) => _lastKnown.TryGetValue(display.DevicePath, out var value) ? value : null;
+    internal bool IsAwaitingWakeResponse(Display display)
+    {
+        var wakeVersion = Interlocked.Read(ref _wakeVersion);
+        return wakeVersion != 0 && (!_responsiveWakeVersions.TryGetValue(display.DevicePath, out var lastResponse) ||
+            lastResponse != wakeVersion);
+    }
+
     public void NotifyDisplayPower(bool awake)
     {
+        if (awake && _displaysAsleep) Interlocked.Increment(ref _wakeVersion);
         _displaysAsleep = !awake;
         if (awake) InvalidateTransports();
         DisplayPowerChanged?.Invoke(awake);
@@ -56,15 +66,18 @@ public partial class MonitorBrightnessController
         public bool? HighLevel;
         public uint Minimum;
         public uint Maximum = 100;
+        public bool HasReadback;
+        public bool HasCurrentReadRange;
+        public bool? WriteHighLevel;
+        public (uint Minimum, uint Maximum)? WriteRange;
         public volatile bool Invalidated;
     }
     private static void RefreshChannel(Channel channel)
     {
         if (!channel.Invalidated) return;
-        channel.HighLevel = null;
-        channel.Minimum = 0;
-        channel.Maximum = 100;
         channel.Invalidated = false;
+        channel.HasCurrentReadRange = false;
+        channel.WriteRange = null;
     }
     private readonly ConcurrentDictionary<string, Channel> _channels = new(StringComparer.OrdinalIgnoreCase);
 
@@ -78,6 +91,7 @@ public partial class MonitorBrightnessController
         _statuses[display.DevicePath] = status;
         if (!status.IsError && status.Brightness.HasValue)
         {
+            _responsiveWakeVersions[display.DevicePath] = Interlocked.Read(ref _wakeVersion);
             if (!_lastKnown.TryGetValue(display.DevicePath, out var previous) || previous != status.Brightness.Value)
                 _versions.AddOrUpdate(display.DevicePath, 1, (_, version) => version + 1);
             _lastKnown[display.DevicePath] = status.Brightness.Value;
@@ -305,32 +319,16 @@ public partial class MonitorBrightnessController
                 if (!HasUnambiguousTarget(display, physicalMonitors)) return false;
                 var targetBrightness = Math.Clamp(brightness, 0, 100);
 
-                foreach (var physicalMonitor in physicalMonitors)
+                if (IsDisplaySleeping) return false;
+                foreach (var monitor in physicalMonitors)
                 {
-                    if (IsDisplaySleeping) return false;
-                    // Use the same API and range that worked for reading this monitor.
-                    // Re-query only on first contact or when the preferred write fails.
-                    if (!channel.HighLevel.HasValue) ReadBrightness(physicalMonitor.Handle, channel, out _);
-                    var highLevel = channel.HighLevel ?? true;
-                    var value = ScaleBrightness(targetBrightness, channel.Minimum, channel.Maximum);
-                    if (IsDisplaySleeping) return false;
-                    if (WriteBrightness(physicalMonitor.Handle, highLevel, value)) return true;
-
-                    var fallback = new Channel();
-                    // A few monitors accept writes through an API that cannot read their level.
-                    // If that read is unavailable, its default 0–100 range is still worth trying.
-                    ReadBrightness(physicalMonitor.Handle, fallback, out _, !highLevel);
-                    if (IsDisplaySleeping) return false;
-                    if (WriteBrightness(physicalMonitor.Handle, !highLevel,
-                            ScaleBrightness(targetBrightness, fallback.Minimum, fallback.Maximum)))
-                    {
-                        channel.HighLevel = !highLevel;
-                        channel.Minimum = fallback.Minimum;
-                        channel.Maximum = fallback.Maximum;
-                        return true;
-                    }
+                    var handle = monitor.Handle;
+                    if (!channel.WriteHighLevel.HasValue && !channel.HasCurrentReadRange)
+                        ReadBrightness(handle, channel, out _);
+                    var highLevel = channel.WriteHighLevel ?? channel.HighLevel ?? true;
+                    if (TryWriteThrough(handle, highLevel, targetBrightness, channel) ||
+                        TryWriteThrough(handle, !highLevel, targetBrightness, channel)) return true;
                 }
-
                 _logger.Warn("Failed to set hardware brightness on {0}.", display.DevicePath);
             }
             finally
@@ -401,6 +399,8 @@ public partial class MonitorBrightnessController
             channel.HighLevel = highLevel;
             channel.Minimum = max <= min ? 0 : min;
             channel.Maximum = max <= min ? 100 : max;
+            channel.HasReadback = true;
+            channel.HasCurrentReadRange = true;
             brightness = highLevel ? NormalizeBrightness(min, current, max) : NormalizeBrightness(current, max);
             return true;
         }
@@ -415,8 +415,55 @@ public partial class MonitorBrightnessController
         return false;
     }
 
-    private bool WriteBrightness(IntPtr handle, bool highLevel, uint value) =>
-        highLevel ? WriteHighLevel(handle, value) : WriteVcp(handle, value);
+    private bool TryWriteThrough(IntPtr handle, bool highLevel, int target, Channel channel)
+    {
+        if (IsDisplaySleeping) return false;
+        var range = channel.WriteHighLevel == highLevel ? channel.WriteRange : null;
+        if (!range.HasValue)
+        {
+            // Some monitors use different Windows APIs for reading and writing.
+            var probe = new Channel();
+            if (!channel.HasCurrentReadRange || channel.HighLevel != highLevel)
+                ReadBrightness(handle, probe, out _, highLevel);
+            else
+                probe = channel;
+            channel.HasReadback |= probe.HasReadback;
+            range = (probe.Minimum, probe.Maximum);
+        }
+
+        var (minimum, maximum) = range.Value;
+        if (IsDisplaySleeping || !WriteAndCheckBrightness(handle, highLevel,
+                ScaleBrightness(target, minimum, maximum), target, channel)) return false;
+
+        channel.WriteHighLevel = highLevel;
+        channel.WriteRange = range;
+        return true;
+    }
+
+    private bool WriteAndCheckBrightness(IntPtr handle, bool highLevel, uint value, int target, Channel channel)
+    {
+        if (!(highLevel ? WriteHighLevel(handle, value) : WriteVcp(handle, value)))
+            return false;
+
+        for (var attempt = 0; attempt < 2 && !IsDisplaySleeping; attempt++)
+        {
+            if (ReadBrightness(handle, channel, out var actual))
+            {
+                var expected = ScaleBrightness(target, channel.Minimum, channel.Maximum);
+                if (actual == NormalizeBrightness(channel.Minimum, expected, channel.Maximum))
+                    return true;
+            }
+            else if (!channel.HasReadback)
+            {
+                // Some displays support writes without exposing a readable brightness level.
+                return true;
+            }
+
+            if (attempt == 0) Thread.Sleep(60);
+        }
+
+        return false;
+    }
 
     protected virtual bool ReadHighLevel(IntPtr handle, out uint min, out uint current, out uint max) =>
         GetMonitorBrightness(handle, out min, out current, out max);
@@ -465,18 +512,7 @@ public partial class MonitorBrightnessController
         if (!display.IsAvailable)
             return IntPtr.Zero;
 
-        var screen = display.DisplayScreen;
-        if (screen is null)
-            return IntPtr.Zero;
-
-        var bounds = screen.Bounds;
-        var center = new Point
-        {
-            X = bounds.X + bounds.Width / 2,
-            Y = bounds.Y + bounds.Height / 2
-        };
-
-        return MonitorFromPoint(center, MonitorDefaultToNull);
+        return display.DisplayScreen?.MonitorHandle ?? IntPtr.Zero;
     }
 
     protected virtual PhysicalMonitor[]? GetPhysicalMonitors(IntPtr monitorHandle)
@@ -490,15 +526,6 @@ public partial class MonitorBrightnessController
             : null;
     }
 
-    private const uint MonitorDefaultToNull = 0;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Point
-    {
-        public int X;
-        public int Y;
-    }
-
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
     protected struct PhysicalMonitor
     {
@@ -507,9 +534,6 @@ public partial class MonitorBrightnessController
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
         public string Description;
     }
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr MonitorFromPoint(Point point, uint flags);
 
     [DllImport("dxva2.dll", EntryPoint = "GetNumberOfPhysicalMonitorsFromHMONITOR")]
     [return: MarshalAs(UnmanagedType.Bool)]

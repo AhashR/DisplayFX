@@ -1,4 +1,5 @@
 using System.IO;
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -125,11 +126,26 @@ internal static class BrightnessFeatureRegressionChecks
                 Check(!row.HasError && hardware.Levels["first"] == 65 && monitor.LastBrightness == 65,
                     "Moving the slider after failure must apply its requested value without a Retry button.");
                 writes = hardware.Writes;
-                hardware.FailNextWrites = 1;
+                hardware.FailNextWrites = 2;
                 row.Brightness = 70;
                 Pump(() => row.FlushPendingBrightnessAsync());
-                Check(hardware.Writes == writes + 2 && hardware.Levels["first"] == 70 && !row.HasError,
-                    "A transient busy monitor must recover with one automatic retry.");
+                Check(hardware.Writes == writes + 3 && hardware.Levels["first"] == 70 && !row.HasError,
+                    "A monitor that is still busy on the first retry must recover without another slider change.");
+                var failedWriteStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var attemptsBeforeEdit = hardware.Writes;
+                hardware.BeforeWrite = () => failedWriteStarted.TrySetResult();
+                hardware.FailNextWrites = 1;
+                Pump(async () =>
+                {
+                    row.Brightness = 71;
+                    var flush = row.FlushPendingBrightnessAsync();
+                    await failedWriteStarted.Task;
+                    row.Brightness = 72;
+                    await flush;
+                });
+                hardware.BeforeWrite = null;
+                Check(hardware.Writes == attemptsBeforeEdit + 2 && monitor.LastBrightness == 72,
+                    "New slider input must supersede a failed write waiting to retry.");
                 using var started = new ManualResetEventSlim();
                 using var release = new ManualResetEventSlim();
                 hardware.BeforeWrite = () => { started.Set(); if (!release.Wait(5000)) throw new TimeoutException(); };
@@ -169,11 +185,20 @@ internal static class BrightnessFeatureRegressionChecks
                 row.Brightness = 75;
                 Pump(() => row.FlushPendingBrightnessAsync());
                 Check(hardware.Levels["first"] == 75, "A recovered slider must accept brightness changes again.");
+                // Exercise the row's read-only reconnect state independently of automatic restoration.
+                persistence.Detach();
                 hardware.NotifyDisplayPower(false);
                 Check(!row.SupportsBrightness && row.Brightness == 75, "Display sleep must suspend controls without changing the visible value.");
-                hardware.NotifyDisplayPower(true);
+                hardware.FailReads.Add("first");
+                hardware.FailSupport.Add("first");
+                Pump(async () => { hardware.NotifyDisplayPower(true); await Task.Delay(50); });
+                Check(row.IsReconnecting && !row.HasError && !row.SupportsBrightness && row.Brightness == 75,
+                    "During wake recovery, keep the last known level and show reconnecting while DDC is unavailable.");
+                hardware.FailReads.Clear();
+                hardware.FailSupport.Clear();
                 Pump(async () => { await Task.Delay(50); await row.RefreshBrightnessAsync(); });
-                Check(row.SupportsBrightness && row.Brightness == 75, "Display wake must automatically recover controls.");
+                Check(row.SupportsBrightness && !row.IsReconnecting && !row.HasError && row.Brightness == 75,
+                    "Display wake must automatically recover controls.");
             }
             hardware.FailReads.Add("unknown");
             using (var unknown = new BrightnessMonitorViewModel(new FakeDisplay("unknown"), hardware, name: "Unknown"))
@@ -211,9 +236,11 @@ internal static class BrightnessFeatureRegressionChecks
             other.LastBrightness = 100;
 
             var firstRestoreAttempts = 0;
+            const int rejectedRestoreAttempts = 12;
             var startupHardware = new FakeBrightness
             {
-                RejectWrite = display => display.DevicePath == first.DevicePath && ++firstRestoreAttempts == 1
+                RejectWrite = display => display.DevicePath == first.DevicePath &&
+                    Interlocked.Increment(ref firstRestoreAttempts) <= rejectedRestoreAttempts
             };
             startupHardware.Levels[first.DevicePath] = 9;
             startupHardware.Levels[second.DevicePath] = 100;
@@ -226,22 +253,98 @@ internal static class BrightnessFeatureRegressionChecks
                 deferInitialization: false);
             var restoreMethod = typeof(BrightnessPersistenceController).GetMethod("RestoreOnStartupAsync",
                 BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var displayChanged = typeof(BrightnessPersistenceController).GetMethod("NotifyDisplaysChanged",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
             Pump(async () =>
             {
                 var restore = (Task)restoreMethod.Invoke(startupPersistence, null)!;
                 var editedRow = flyout.Monitors.Single(row => row.Display == editedDisplay);
                 editedRow.Brightness = 65;
                 await editedRow.FlushPendingBrightnessAsync();
+                for (var attempt = 1; attempt <= rejectedRestoreAttempts; attempt++)
+                {
+                    while (Volatile.Read(ref firstRestoreAttempts) < attempt) await Task.Delay(10);
+                    displayChanged.Invoke(startupPersistence, null);
+                }
                 await restore;
             });
-            Check(!computer.IsRememberBrightnessOnStart && firstRestoreAttempts == 2 &&
+            Check(!computer.IsRememberBrightnessOnStart && firstRestoreAttempts == rejectedRestoreAttempts + 1 &&
                 startupHardware.Levels[first.DevicePath] == 68,
-                "Startup restores the last slider level even with the retired setting off, and retries a busy monitor.");
-            Check(startupHardware.Levels[second.DevicePath] == 100 && startupHardware.Writes == 3,
+                "Startup restores the last slider level even after the monitor rejects more attempts than the old retry limit.");
+            Check(startupHardware.Levels[second.DevicePath] == 100 && startupHardware.Writes == rejectedRestoreAttempts + 2,
                 "Startup must skip a display that already has the saved level and avoid writing a superseded level.");
             Check(data.Load().Value.Monitors.Single(item => item.DisplayDevicePath == editedDisplay.DevicePath).LastBrightness == 65 &&
                 startupHardware.Levels[editedDisplay.DevicePath] == 65,
                 "A slider change during startup must take precedence on disk and on the display.");
+
+            flyout.Dispose();
+            Pump(async () =>
+            {
+                var beforeWake = startupHardware.Writes;
+                startupHardware.Levels[first.DevicePath] = 90;
+                startupHardware.NotifyDisplayPower(true);
+                await (Task)restoreMethod.Invoke(startupPersistence, null)!;
+                Check(startupHardware.Levels[first.DevicePath] == 90 && startupHardware.Writes == beforeWake,
+                    "An awake notification without preceding sleep must leave manual OSD changes alone.");
+
+                startupHardware.NotifyDisplayPower(false);
+                startupHardware.FailNextWrites = 1;
+                startupHardware.NotifyDisplayPower(true);
+                await (Task)restoreMethod.Invoke(startupPersistence, null)!;
+                Check(startupHardware.Levels[first.DevicePath] == 68 && monitor.LastBrightness == 68 &&
+                      startupHardware.Writes == beforeWake + 2,
+                    "With the flyout closed, wake must retry the saved level after an OSD reset and skip unchanged displays.");
+
+                // Some displays report the old level once before loading their OSD setting.
+                void ResetAfterRead(Display display, BrightnessStatus status)
+                {
+                    if (display != first || status.Brightness != 68) return;
+                    startupHardware.StatusChanged -= ResetAfterRead;
+                    startupHardware.Levels[first.DevicePath] = 85;
+                }
+                startupHardware.NotifyDisplayPower(false);
+                startupHardware.StatusChanged += ResetAfterRead;
+                startupHardware.NotifyDisplayPower(true);
+                await (Task)restoreMethod.Invoke(startupPersistence, null)!;
+                Check(startupHardware.Levels[first.DevicePath] == 68 && startupHardware.Writes == beforeWake + 3,
+                    "A second wake must recover an OSD reset that occurs after the first successful read.");
+            });
+
+            var queuedFlyout = new BrightnessFlyoutViewModel(startupHardware, startupCache, startupPersistence,
+                deferInitialization: false);
+            Pump(async () =>
+            {
+                startupHardware.NotifyDisplayPower(false);
+                startupHardware.FailReads.Add(first.DevicePath);
+                startupHardware.FailSupport.Add(first.DevicePath);
+                startupHardware.FailWrites = true;
+                startupHardware.NotifyDisplayPower(true);
+                var row = queuedFlyout.Monitors.Single(item => item.Display == first);
+                while (row.SupportsBrightness || !row.IsReconnecting) await Task.Delay(10);
+                Check(row.CanAdjustBrightness, "A previously supported display can accept a new request while it reconnects.");
+                row.Brightness = 71;
+                await row.FlushPendingBrightnessAsync();
+                row.Brightness = 74;
+                await row.FlushPendingBrightnessAsync();
+                Check(row.StatusMessage.Contains("74%") && monitor.LastBrightness == 68,
+                    "Only the latest unconfirmed target is pending and saved brightness stays confirmed.");
+                queuedFlyout.Dispose();
+
+                startupHardware.NotifyDisplayPower(false);
+                var writesWhileAsleep = startupHardware.Writes;
+                await Task.Delay(1100);
+                Check(startupHardware.Writes == writesWhileAsleep, "Pending requests must not send commands to sleeping displays.");
+
+                startupHardware.FailReads.Clear();
+                startupHardware.FailSupport.Clear();
+                startupHardware.FailWrites = false;
+                startupHardware.NotifyDisplayPower(true);
+                await (Task)restoreMethod.Invoke(startupPersistence, null)!;
+                Check(startupHardware.Levels[first.DevicePath] == 74 && monitor.LastBrightness == 74 &&
+                      startupHardware.Writes == writesWhileAsleep + 1,
+                    "Wake must finish the latest queued adjustment and persist it even after the flyout closes.");
+            });
+            startupPersistence.Detach();
         }
         finally
         {
@@ -254,7 +357,7 @@ internal static class BrightnessFeatureRegressionChecks
     private sealed class FakeBrightness : MonitorBrightnessController
     {
         public FakeBrightness() : base(LogManager.GetLogger("FakeBrightness")) { }
-        public readonly Dictionary<string, int> Levels = new(StringComparer.OrdinalIgnoreCase);
+        public readonly ConcurrentDictionary<string, int> Levels = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> FailReads = new(StringComparer.OrdinalIgnoreCase);
         public readonly HashSet<string> FailSupport = new(StringComparer.OrdinalIgnoreCase);
         public bool FailWrites;

@@ -358,6 +358,7 @@ public partial class ShellViewModel : Conductor<IScreen>, IHandle<ProfileSetting
             return;
         }
         _modelVersion++;
+        _brightnessPersistenceController.NotifyDisplaysChanged();
         var paths = refresh.Value.Monitors.Select(monitor => monitor.DisplayDevicePath)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var retained in _retainedMonitors.ToList())

@@ -11,7 +11,8 @@
        <TextBlock Grid.Column="1" Text="" FontFamily="Segoe MDL2 Assets" Foreground="#F0B86E" Margin="8,0" VerticalAlignment="Center" Visibility="{Binding HasError, Converter={StaticResource BoolVisibility}}" ToolTip="{Binding StatusMessage}" />
        <TextBlock Grid.Column="2" Text="{Binding BrightnessText}" Foreground="{DynamicResource TextMutedBrush}" FontSize="{DynamicResource ContentFontSize}" VerticalAlignment="Center" />
       </Grid>
-      <Slider Height="28" AutomationProperties.Name="{Binding Name}" Style="{DynamicResource BrightnessSliderStyle}" Minimum="0" Maximum="100" SmallChange="1" LargeChange="5" Value="{Binding Brightness}" IsEnabled="{Binding SupportsBrightness}" />
+      <Slider Height="28" AutomationProperties.Name="{Binding Name}" Style="{DynamicResource BrightnessSliderStyle}" Minimum="0" Maximum="100" SmallChange="1" LargeChange="5" Value="{Binding Brightness}" IsEnabled="{Binding CanAdjustBrightness}" />
+      <TextBlock Text="{Binding StatusMessage}" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" Visibility="{Binding IsReconnecting, Converter={StaticResource BoolVisibility}}" />
      </StackPanel>
     </DataTemplate></ItemsControl.ItemTemplate>
    </ItemsControl></ScrollViewer>

@@ -110,7 +110,7 @@ internal static class BrightnessRegressionChecks
         Equal(true, hardware.SetBrightness(raw, 80), "A raw-only monitor accepts a matching write");
         Equal(204u, hardware.LastRawValue, "Raw writes use the cached nonstandard maximum");
         Equal(0, hardware.HighWrites, "A raw-only read must not be followed by a blind high-level write");
-        Equal(probes, hardware.Reads, "Healthy writes must not re-query the hardware range");
+        Equal(probes + 1, hardware.Reads, "Healthy writes only read back the resulting brightness");
         Equal<int?>(50, hardware.GetBrightness(high), "High-level brightness uses its nonzero minimum");
         Equal(true, hardware.SetBrightness(high, 25), "High-level displays retain their working transport");
         Equal(70u, hardware.LastHighValue, "High-level writes use the cached minimum and maximum");
@@ -121,7 +121,19 @@ internal static class BrightnessRegressionChecks
         var highWrites = hardware.HighWrites;
         Equal(true, hardware.SetBrightness(high, 10), "The working fallback remains usable");
         Equal(highWrites, hardware.HighWrites, "A successful fallback becomes the preferred write transport");
-        Equal(probes, hardware.Reads, "Fallback success avoids repeated probing on later writes");
+        Equal(probes + 1, hardware.Reads, "The cached fallback only needs one read to verify later writes");
+        hardware.HighWriteFails = false;
+        hardware.IgnoreHighWrite = true;
+        high = new FakeDisplay("ignored-high");
+        highWrites = hardware.HighWrites;
+        Equal(true, hardware.SetBrightness(high, 60), "A silently ignored write is retried through the other transport");
+        Equal(highWrites + 1, hardware.HighWrites, "A new display tries its readable route before falling back");
+        Equal(153u, hardware.LastRawValue, "The fallback must actually apply the new brightness");
+        hardware.InvalidateDisplayTransport(high);
+        hardware.IgnoreRawWrite = true;
+        Equal(false, hardware.SetBrightness(high, 80), "Readback mismatch through both transports must fail the write");
+        Equal<int?>(60, hardware.GetLastKnownBrightness(high), "An ignored write must retain the last confirmed value");
+        hardware.IgnoreHighWrite = hardware.IgnoreRawWrite = false;
         hardware.MaximumConcurrentWrites = 0;
         Task.WaitAll(Task.Run(() => hardware.SetBrightness(raw, 30)), Task.Run(() => hardware.SetBrightness(raw, 90)));
         Equal(1, hardware.MaximumConcurrentWrites, "Concurrent requests for one monitor are serialized");
@@ -129,14 +141,25 @@ internal static class BrightnessRegressionChecks
         hardware.RawWriteFails = true;
         hardware.HighWriteFails = false;
         Equal(true, hardware.SetBrightness(raw, 35), "Write-only high-level firmware remains usable when raw writes fail");
-        Equal(35u, hardware.LastHighValue, "An unreadable alternative uses a bounded percentage range");
+        Equal(35u, hardware.LastHighValue, "An unreadable write transport uses a bounded percentage range");
         var reads = hardware.Reads;
         hardware.NotifyDisplayPower(false);
         Equal<int?>(null, hardware.GetBrightness(raw), "Sleeping displays must not be read as a fake brightness value");
         Equal(false, hardware.SetBrightness(raw, 50), "Sleeping displays must not accept accidental brightness writes");
         Equal(reads, hardware.Reads, "Display sleep skips slow native brightness queries");
         hardware.NotifyDisplayPower(true);
-        Equal<int?>(50, hardware.GetBrightness(high), "Wake invalidates the cached transport and probes the display again");
+        Equal<int?>(60, hardware.GetBrightness(high), "Wake invalidates the cached transport and probes the display again");
+
+        var splitTransport = new NativeFixture { RawReadUnavailableOnHigh = true, HighWriteFails = true };
+        Equal<int?>(50, splitTransport.GetBrightness(high), "A split-transport monitor reads through the high-level API");
+        Equal(true, splitTransport.SetBrightness(high, 42), "The same monitor can apply brightness through VCP");
+        Equal(42u, splitTransport.LastRawValue, "VCP uses the default percentage range when its read is unavailable");
+        splitTransport.NotifyDisplayPower(false);
+        splitTransport.NotifyDisplayPower(true);
+        Equal<int?>(42, splitTransport.GetBrightness(high), "A wake-time read still uses the working high-level API");
+        highWrites = splitTransport.HighWrites;
+        Equal(true, splitTransport.SetBrightness(high, 44), "The first write after wake uses the previously working VCP route");
+        Equal(highWrites, splitTransport.HighWrites, "Neither a successful read nor a wake invalidates the proven write route");
         Equal<bool?>(false, DisplayPowerNotifications.ParseState(DisplayPowerNotifications.DisplayState, 4, 0), "Display-off notification is parsed");
         Equal<bool?>(true, DisplayPowerNotifications.ParseState(DisplayPowerNotifications.DisplayState, 4, 1), "Display-on notification is parsed");
         Equal<bool?>(true, DisplayPowerNotifications.ParseState(DisplayPowerNotifications.DisplayState, 4, 2), "A dimmed display remains awake");
@@ -149,8 +172,9 @@ internal static class BrightnessRegressionChecks
         public NativeFixture() : base(LogManager.GetLogger("NativeBrightnessFixture")) { }
         public int Reads, HighWrites, Acquired, Released, MaximumConcurrentWrites;
         public uint LastRawValue, LastHighValue;
-        public bool HighWriteFails, RawWriteFails;
+        public bool HighWriteFails, RawWriteFails, IgnoreHighWrite, IgnoreRawWrite, RawReadUnavailableOnHigh;
         private int _concurrentWrites;
+        private readonly double[] _levels = { 50, 50 };
         protected override IntPtr GetMonitorHandle(Display display) => new(display.DevicePath == "raw" ? 1 : 2);
         protected override PhysicalMonitor[] GetPhysicalMonitors(IntPtr handle)
         {
@@ -161,19 +185,32 @@ internal static class BrightnessRegressionChecks
         protected override bool ReadHighLevel(IntPtr handle, out uint min, out uint current, out uint max)
         {
             Reads++;
-            min = 20; current = 120; max = 220;
+            min = 20; current = 20 + (uint)Math.Round(_levels[1] * 2); max = 220;
             return handle.ToInt32() == 2;
         }
         protected override bool ReadVcp(IntPtr handle, out uint current, out uint max)
-        { Reads++; current = 128; max = 255; return true; }
+        {
+            Reads++;
+            current = (uint)Math.Round(_levels[handle.ToInt32() - 1] * 2.55);
+            max = 255;
+            return !RawReadUnavailableOnHigh || handle.ToInt32() != 2;
+        }
         protected override bool WriteHighLevel(IntPtr handle, uint value)
-        { HighWrites++; LastHighValue = value; return !HighWriteFails; }
+        {
+            HighWrites++;
+            LastHighValue = value;
+            if (!HighWriteFails && !IgnoreHighWrite)
+                _levels[handle.ToInt32() - 1] = handle.ToInt32() == 2 ? (value - 20) / 2.0 : value;
+            return !HighWriteFails;
+        }
         protected override bool WriteVcp(IntPtr handle, uint value)
         {
             var active = Interlocked.Increment(ref _concurrentWrites);
             MaximumConcurrentWrites = Math.Max(MaximumConcurrentWrites, active);
             Thread.Sleep(20);
             LastRawValue = value;
+            if (!RawWriteFails && !IgnoreRawWrite)
+                _levels[handle.ToInt32() - 1] = RawReadUnavailableOnHigh && handle.ToInt32() == 2 ? value : value * 100.0 / 255;
             Interlocked.Decrement(ref _concurrentWrites);
             return !RawWriteFails;
         }

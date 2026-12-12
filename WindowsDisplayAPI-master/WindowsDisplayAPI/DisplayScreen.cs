@@ -23,6 +23,9 @@ namespace WindowsDisplayAPI
             _monitorHandle = monitorHandle;
         }
 
+        /// <summary>Gets the Windows monitor handle for this enumerated screen.</summary>
+        public IntPtr MonitorHandle => _monitorHandle;
+
         /// <summary>
         /// Gets the source identification number
         /// </summary>

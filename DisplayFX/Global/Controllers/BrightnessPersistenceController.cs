@@ -11,23 +11,23 @@ using Monitor = DisplayFX.Objects.Entities.Monitor;
 namespace DisplayFX.Global.Controllers;
 
 /// <summary>
-///     Persists user-requested hardware brightness and restores it after startup.
+///     Persists confirmed hardware brightness and keeps pending writes across display outages.
 /// </summary>
 public class BrightnessPersistenceController
 {
-    private static readonly TimeSpan[] StartupRestoreDelays =
-    {
-        TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5),
-        TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(15)
-    };
-
     private readonly DataController _dataController;
     private readonly DisplayCache _displayCache;
     private readonly ILogger _logger;
     private readonly MonitorBrightnessController _monitorBrightnessController;
-    private readonly Dictionary<Monitor, (int Brightness, CancellationTokenSource Cancellation)> _startupRestores = new();
+    private readonly Dictionary<Monitor, PendingBrightness> _pending = new();
+    private sealed record PendingBrightness(int Level, bool Remember, CancellationTokenSource Cancellation);
     private Computer? _computer;
     private bool _startupRestoreStarted;
+    private bool _restoreOnWake;
+    private long _verifyWakeAfter;
+    private Task _recovery = Task.CompletedTask;
+    private CancellationTokenSource? _recoveryWait;
+    private bool _recoverNow;
 
     public BrightnessPersistenceController(
         DataController dataController,
@@ -47,14 +47,22 @@ public class BrightnessPersistenceController
     /// </summary>
     public void Attach(Computer computer)
     {
+        if (ReferenceEquals(computer, _computer)) return;
+        Detach();
         _computer = computer;
+        _monitorBrightnessController.DisplayPowerChanged += OnDisplayPowerChanged;
     }
 
     public void Detach()
     {
-        foreach (var restore in _startupRestores.Values)
-            restore.Cancellation.Cancel();
+        _monitorBrightnessController.DisplayPowerChanged -= OnDisplayPowerChanged;
+        foreach (var monitor in _pending.Keys.ToArray()) RemovePending(monitor);
         _computer = null;
+        _startupRestoreStarted = false;
+        _restoreOnWake = false;
+        _verifyWakeAfter = 0;
+        _recoverNow = false;
+        _recoveryWait?.Cancel();
     }
 
     public bool IsLinked
@@ -84,73 +92,149 @@ public class BrightnessPersistenceController
     public int? GetRememberedBrightness(Display display) => _computer?.Monitors.FirstOrDefault(monitor =>
         string.Equals(monitor.DisplayDevicePath, display.DevicePath, StringComparison.OrdinalIgnoreCase))?.LastBrightness;
     public DisplayFX.Objects.Entities.Monitor? GetMonitor(Display display) => _computer?.Monitors.FirstOrDefault(monitor => string.Equals(monitor.DisplayDevicePath, display.DevicePath, StringComparison.OrdinalIgnoreCase));
-    internal void CancelStartupRestore(Display display)
+    internal void SupersedePendingBrightness(Display display)
     {
-        if (GetMonitor(display) is { } monitor && _startupRestores.TryGetValue(monitor, out var restore))
-            restore.Cancellation.Cancel();
+        if (GetMonitor(display) is { } monitor) RemovePending(monitor);
+        if (_pending.Count == 0) _recoveryWait?.Cancel();
     }
 
-    internal async Task RestoreOnStartupAsync()
+    internal int? GetPendingSliderBrightness(Display display) =>
+        GetMonitor(display) is { } monitor && _pending.TryGetValue(monitor, out var pending) && pending.Remember
+            ? pending.Level : null;
+
+    internal bool DeferSliderBrightness(Display display, int brightness)
+    {
+        if (GetMonitor(display) is not { } monitor ||
+            (monitor.LastBrightness == null && _monitorBrightnessController.GetLastKnownBrightness(display) == null))
+            return false;
+
+        RemovePending(monitor);
+        _pending.Add(monitor, new PendingBrightness(brightness, true, new CancellationTokenSource()));
+        NotifyDisplaysChanged();
+        StartRecovery();
+        return true;
+    }
+
+    internal Task RestoreOnStartupAsync()
     {
         if (_computer is null || _startupRestoreStarted)
-            return;
+            return _recovery;
 
         _startupRestoreStarted = true;
-        foreach (var monitor in _computer.Monitors)
+        QueueRememberedBrightness(_computer);
+        NotifyDisplaysChanged();
+        StartRecovery();
+        return _recovery;
+    }
+
+    private void QueueRememberedBrightness(Computer computer)
+    {
+        foreach (var monitor in computer.Monitors)
         {
-            if (monitor.LastBrightness is int brightness)
-                _startupRestores.Add(monitor, (brightness, new CancellationTokenSource()));
+            if (monitor.LastBrightness is int brightness && !_pending.ContainsKey(monitor))
+                _pending.Add(monitor, new PendingBrightness(brightness, false, new CancellationTokenSource()));
+        }
+    }
+
+    private void RemovePending(Monitor monitor)
+    {
+        if (!_pending.Remove(monitor, out var pending)) return;
+        pending.Cancellation.Cancel();
+        pending.Cancellation.Dispose();
+    }
+
+    private void StartRecovery()
+    {
+        if (_recovery.IsCompleted && _pending.Count > 0) _recovery = RecoverAsync();
+    }
+
+    internal void NotifyDisplaysChanged()
+    {
+        if (_pending.Count == 0) return;
+        _recoverNow = true;
+        _recoveryWait?.Cancel();
+    }
+
+    private void OnDisplayPowerChanged(bool awake)
+    {
+        if (!awake)
+        {
+            _restoreOnWake = true;
+            _recoveryWait?.Cancel();
+            return;
         }
 
-        try
+        if (_restoreOnWake && _computer != null)
         {
-            foreach (var delay in StartupRestoreDelays)
+            _restoreOnWake = false;
+            // Some monitors report the previous level before loading their OSD defaults.
+            // Keep automatic restores pending for a second pass in the recovery loop.
+            _verifyWakeAfter = Environment.TickCount64 + 2000;
+            QueueRememberedBrightness(_computer);
+        }
+        NotifyDisplaysChanged();
+        StartRecovery();
+    }
+
+    private async Task RecoverAsync()
+    {
+        var delay = 1;
+        while (_pending.Count > 0)
+        {
+            if (_monitorBrightnessController.IsDisplaySleeping || !_recoverNow)
             {
-                if (_startupRestores.Count == 0)
-                    break;
-
-                await Task.Delay(delay);
-                if (_startupRestores.Values.All(restore => restore.Cancellation.IsCancellationRequested))
-                    break;
-
-                IReadOnlyList<Display> displays;
-                try
-                {
-                    displays = await Task.Run(() =>
-                    {
-                        _displayCache.Refresh();
-                        return _displayCache.GetDisplays();
-                    });
-                }
-                catch (Exception exception)
-                {
-                    _logger.Warn(exception, "Could not enumerate displays for brightness restoration.");
-                    continue;
-                }
-
-                foreach (var (monitor, (brightness, cancellation)) in _startupRestores.ToArray())
-                {
-                    var display = displays.FirstOrDefault(candidate =>
-                        string.Equals(candidate.DevicePath, monitor.DisplayDevicePath, StringComparison.OrdinalIgnoreCase));
-                    if (!cancellation.IsCancellationRequested && (display is null || !await Task.Run(() =>
-                            _monitorBrightnessController.TryRestoreBrightness(display, brightness, cancellation.Token))))
-                        continue;
-
-                    _startupRestores.Remove(monitor);
-                    cancellation.Dispose();
-                }
+                using var wait = new CancellationTokenSource();
+                _recoveryWait = wait;
+                var interval = _monitorBrightnessController.IsDisplaySleeping
+                    ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(delay);
+                try { await Task.Delay(interval, wait.Token); }
+                catch (OperationCanceledException) { }
+                finally { _recoveryWait = null; }
             }
+
+            if (_pending.Count == 0 || _monitorBrightnessController.IsDisplaySleeping) continue;
+            if (_recoverNow) delay = 1;
+            _recoverNow = false;
+            try { await TryPendingBrightnessAsync(); }
+            catch (Exception exception)
+            {
+                _logger.Warn(exception, "Could not check pending monitor brightness.");
+            }
+            var maximumDelay = _pending.Values.Any(pending => pending.Remember) ? 5 : 30;
+            delay = Math.Min(delay * 2, maximumDelay);
         }
-        catch (Exception exception)
+    }
+
+    private async Task TryPendingBrightnessAsync()
+    {
+        var displays = await Task.Run(() =>
         {
-            _logger.Warn(exception, "Failed to restore remembered monitor brightness.");
-        }
-        finally
+            _displayCache.Refresh();
+            return _displayCache.GetDisplays();
+        });
+
+        var attempts = _pending.Select(async entry =>
         {
-            foreach (var restore in _startupRestores.Values)
-                restore.Cancellation.Dispose();
-            _startupRestores.Clear();
-        }
+            var (monitor, pending) = entry;
+            var display = displays.FirstOrDefault(candidate =>
+                string.Equals(candidate.DevicePath, monitor.DisplayDevicePath, StringComparison.OrdinalIgnoreCase));
+            if (display == null) return;
+            var token = pending.Cancellation.Token;
+            try
+            {
+                if (!await Task.Run(() => _monitorBrightnessController.TryRestoreBrightness(display, pending.Level, token)))
+                    return;
+                if (!_pending.TryGetValue(monitor, out var current) || !ReferenceEquals(current, pending)) return;
+                if (!pending.Remember && Environment.TickCount64 < _verifyWakeAfter) return;
+                RemovePending(monitor);
+                if (pending.Remember) Remember(display, pending.Level);
+            }
+            catch (Exception exception)
+            {
+                _logger.Warn(exception, "Could not recover brightness for {0}.", monitor.DisplayName);
+            }
+        }).ToArray();
+        await Task.WhenAll(attempts);
     }
 
     public void Remember(Display display, int brightness)
